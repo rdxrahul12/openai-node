@@ -206,6 +206,108 @@ function createStructuredStream(kind: 'content' | 'tool', fragments: Iterable<st
   });
 }
 
+async function* splitFunctionNameChunks(): AsyncGenerator<Chunk> {
+  yield chunk({
+    role: 'assistant',
+    tool_calls: [
+      {
+        index: 0,
+        id: 'call_split_name',
+        type: 'function',
+        function: { name: 'get_', arguments: '' },
+      },
+    ],
+  });
+  yield chunk({
+    tool_calls: [{ index: 0, function: { name: 'weather', arguments: '{"city":"SF"}' } }],
+  });
+  yield chunk({}, 'tool_calls');
+}
+
+async function* repeatedFunctionNameChunks(): AsyncGenerator<Chunk> {
+  yield chunk({
+    role: 'assistant',
+    tool_calls: [
+      {
+        index: 0,
+        id: 'call_repeated_name',
+        type: 'function',
+        function: { name: 'get_weather', arguments: '{' },
+      },
+    ],
+  });
+  yield chunk({
+    tool_calls: [{ index: 0, function: { name: 'get_weather', arguments: '"city":"SF"' } }],
+  });
+  yield chunk({
+    tool_calls: [{ index: 0, function: { arguments: '}' } }],
+  });
+  yield chunk({}, 'tool_calls');
+}
+
+async function* interleavedFunctionNameChunks(): AsyncGenerator<Chunk> {
+  yield chunk({
+    role: 'assistant',
+    tool_calls: [
+      {
+        index: 0,
+        id: 'call_read',
+        type: 'function',
+        function: { name: 'read_', arguments: '{' },
+      },
+      {
+        index: 1,
+        id: 'call_list',
+        type: 'function',
+        function: { name: 'list_', arguments: '{' },
+      },
+    ],
+  });
+  yield chunk({
+    tool_calls: [{ index: 1, function: { name: 'cities', arguments: '}' } }],
+  });
+  yield chunk({
+    tool_calls: [{ index: 0, function: { name: 'cities', arguments: '}' } }],
+  });
+  yield chunk({}, 'tool_calls');
+}
+
+async function* splitUnconfiguredFunctionNameChunks(): AsyncGenerator<Chunk> {
+  yield chunk({
+    role: 'assistant',
+    tool_calls: [
+      {
+        index: 0,
+        id: 'call_split_unconfigured',
+        type: 'function',
+        function: { name: 'get_', arguments: '' },
+      },
+    ],
+  });
+  yield chunk({
+    tool_calls: [{ index: 0, function: { name: 'weather', arguments: '{"city":"SF"}' } }],
+  });
+  yield chunk({}, 'tool_calls');
+}
+
+async function* splitStrictFunctionNameChunks(): AsyncGenerator<Chunk> {
+  yield chunk({
+    role: 'assistant',
+    tool_calls: [
+      {
+        index: 0,
+        id: 'call_split_strict',
+        type: 'function',
+        function: { name: 'bounded_', arguments: '{"value":"' },
+      },
+    ],
+  });
+  yield chunk({
+    tool_calls: [{ index: 0, function: { name: 'tool', arguments: 'split"}' } }],
+  });
+  yield chunk({}, 'tool_calls');
+}
+
 afterEach(() => vi.restoreAllMocks());
 
 it.each(['content', 'tool'] as const)(
@@ -3343,6 +3445,92 @@ it('charges repeated whole-snapshot strict-tool scans to the cumulative parse-wo
   expect(failure).toBeInstanceOf(Error);
   expect(failure).toHaveProperty('message', expect.stringMatching(/structured JSON parse-work limit/u));
   expect(parse.mock.calls.length).toBeLessThan(toolCount);
+});
+
+it('accumulates split function.name deltas', async () => {
+  const completion = await ChatCompletionStream.createChatCompletion(
+    createClient(splitFunctionNameChunks()),
+    {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Split the function name across chunks' }],
+    },
+  ).finalChatCompletion();
+
+  const call = completion.choices[0]?.message.tool_calls?.[0];
+  expect(call?.type).toBe('function');
+  if (call?.type === 'function') {
+    expect(call.function.name).toBe('get_weather');
+    expect(call.function.arguments).toBe('{"city":"SF"}');
+  }
+});
+
+it('preserves repeated full and omitted function.name deltas', async () => {
+  const completion = await ChatCompletionStream.createChatCompletion(
+    createClient(repeatedFunctionNameChunks()),
+    {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Repeat and omit the full function name' }],
+    },
+  ).finalChatCompletion();
+
+  const call = completion.choices[0]?.message.tool_calls?.[0];
+  expect(call?.type).toBe('function');
+  if (call?.type === 'function') {
+    expect(call.function.name).toBe('get_weather');
+    expect(call.function.arguments).toBe('{"city":"SF"}');
+  }
+});
+
+it('accumulates interleaved split function.name deltas by tool call index', async () => {
+  const completion = await ChatCompletionStream.createChatCompletion(
+    createClient(interleavedFunctionNameChunks()),
+    {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Split and interleave two tool names' }],
+    },
+  ).finalChatCompletion();
+
+  const firstCall = completion.choices[0]?.message.tool_calls?.[0];
+  const secondCall = completion.choices[0]?.message.tool_calls?.[1];
+  expect(firstCall?.type === 'function' ? firstCall.function.name : undefined).toBe('read_cities');
+  expect(secondCall?.type === 'function' ? secondCall.function.name : undefined).toBe('list_cities');
+});
+
+it('accumulates a split function.name delta when an unrelated auto-parseable tool is configured', async () => {
+  const completion = await ChatCompletionStream.createChatCompletion(
+    createClient(splitUnconfiguredFunctionNameChunks()),
+    {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Split an unconfigured tool name' }],
+      tools: [strictTool],
+    },
+  ).finalChatCompletion();
+
+  const call = completion.choices[0]?.message.tool_calls?.[0];
+  expect(call?.type).toBe('function');
+  if (call?.type === 'function') {
+    expect(call.function.name).toBe('get_weather');
+    expect(call.function.arguments).toBe('{"city":"SF"}');
+  }
+});
+
+it('parses arguments after a split function.name completes a configured strict tool', async () => {
+  const completion = await ChatCompletionStream.createChatCompletion(
+    createClient(splitStrictFunctionNameChunks()),
+    {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'Split a configured strict tool name' }],
+      tools: [strictTool],
+    },
+  ).finalChatCompletion();
+
+  const call = completion.choices[0]?.message.tool_calls?.[0];
+  expect(call?.type).toBe('function');
+  if (call?.type === 'function') {
+    expect(call.function.name).toBe('bounded_tool');
+    expect(call.function.arguments).toBe('{"value":"split"}');
+    expect(call.function.parsed_arguments).toEqual({ value: 'split' });
+  }
 });
 
 it('refreshes the partial snapshot when a top-level structured JSON string closes', async () => {
